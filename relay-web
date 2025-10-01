@@ -1,0 +1,402 @@
+/* USER CODE BEGIN Header */
+/**
+  ******************************************************************************
+  * @file           : main.c
+  * @brief          : STM32 + ESP-01 릴레이 제어 웹서버
+  * @hardware       : UART2 (PA2=TX, PA3=RX), Relay (PA9)
+  ******************************************************************************
+  */
+/* USER CODE END Header */
+
+#include "main.h"
+#include "usart.h"
+#include "gpio.h"
+
+/* USER CODE BEGIN Includes */
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+/* USER CODE END Includes */
+
+/* Private variables ---------------------------------------------------------*/
+
+/* USER CODE BEGIN PV */
+// WiFi 설정
+#define WIFI_SSID "YOUR_SSID"
+#define WIFI_PASSWORD "YOUR_PASSWORD"
+
+// 릴레이 설정
+#define RELAY_NO true  // true = Normally Open
+#define RELAY_GPIO GPIO_PIN_9
+#define RELAY_PORT GPIOA
+
+// 버퍼
+#define ESP_RX_BUFFER_SIZE 2048
+volatile uint8_t esp_rx_buffer[ESP_RX_BUFFER_SIZE];
+volatile uint16_t esp_rx_index = 0;
+uint8_t uart_rx_byte;
+volatile uint8_t new_data_received = 0;
+
+// 릴레이 상태
+uint8_t relay_state = 0;  // 0=OFF, 1=ON
+
+// HTML 템플릿
+const char html_part1[] = 
+    "HTTP/1.1 200 OK\r\n"
+    "Content-Type: text/html\r\n"
+    "Connection: close\r\n\r\n"
+    "<!DOCTYPE HTML><html>"
+    "<head>"
+    "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+    "<style>"
+    "html{font-family:Arial;display:inline-block;text-align:center;}"
+    "h2{font-size:3.0rem;}"
+    "p{font-size:3.0rem;}"
+    "body{max-width:600px;margin:0px auto;padding-bottom:25px;}"
+    ".switch{position:relative;display:inline-block;width:120px;height:68px}"
+    ".switch input{display:none}"
+    ".slider{position:absolute;top:0;left:0;right:0;bottom:0;background-color:#ccc;border-radius:34px}"
+    ".slider:before{position:absolute;content:\"\";height:52px;width:52px;left:8px;bottom:8px;background-color:#fff;-webkit-transition:.4s;transition:.4s;border-radius:68px}"
+    "input:checked+.slider{background-color:#2196F3}"
+    "input:checked+.slider:before{-webkit-transform:translateX(52px);-ms-transform:translateX(52px);transform:translateX(52px)}"
+    "</style>"
+    "</head>"
+    "<body>"
+    "<h2>ESP Web Server</h2>"
+    "<h4>Relay #1 - GPIO PA9</h4>"
+    "<label class=\"switch\"><input type=\"checkbox\" onchange=\"toggleCheckbox(this)\" id=\"1\" ";
+
+const char html_checked[] = "checked";
+
+const char html_part2[] = 
+    "><span class=\"slider\"></span></label>"
+    "<script>function toggleCheckbox(element){"
+    "var xhr=new XMLHttpRequest();"
+    "if(element.checked){xhr.open(\"GET\",\"/update?relay=1&state=1\",true);}"
+    "else{xhr.open(\"GET\",\"/update?relay=1&state=0\",true);}"
+    "xhr.send();}"
+    "</script>"
+    "</body></html>";
+
+/* USER CODE END PV */
+
+/* Private function prototypes -----------------------------------------------*/
+void SystemClock_Config(void);
+
+/* USER CODE BEGIN PFP */
+// ESP-01 함수
+void ESP_SendCommand(const char* cmd, uint32_t delay_ms);
+void ESP_ClearBuffer(void);
+int ESP_WaitResponse(const char* expected, uint32_t timeout);
+int ESP_InitWiFi(void);
+void ESP_SafeBufferCopy(char* dest, volatile uint8_t* src, size_t max_len);
+int ESP_ExtractLinkID(const char* buffer);
+void ESP_SendHTML(int link_id);
+void ESP_HandleRequest(int link_id);
+void ESP_SendOK(int link_id);
+
+// 릴레이 함수
+void Relay_Init(void);
+void Relay_Set(uint8_t state);
+uint8_t Relay_GetState(void);
+/* USER CODE END PFP */
+
+int main(void)
+{
+    HAL_Init();
+    SystemClock_Config();
+    MX_GPIO_Init();
+    MX_USART2_UART_Init();
+
+    /* USER CODE BEGIN 2 */
+    HAL_Delay(2000);
+    
+    // 릴레이 초기화
+    Relay_Init();
+    
+    // UART 인터럽트 시작
+    HAL_UART_Receive_IT(&huart2, &uart_rx_byte, 1);
+    
+    // ESP-01 초기화
+    if (!ESP_InitWiFi()) {
+        // 초기화 실패 - 릴레이 빠르게 깜빡임
+        while(1) {
+            Relay_Set(1);
+            HAL_Delay(200);
+            Relay_Set(0);
+            HAL_Delay(200);
+        }
+    }
+    
+    // 초기화 성공 표시
+    for(int i = 0; i < 3; i++) {
+        Relay_Set(1);
+        HAL_Delay(100);
+        Relay_Set(0);
+        HAL_Delay(100);
+    }
+    
+    uint32_t last_activity = HAL_GetTick();
+    /* USER CODE END 2 */
+
+    /* Infinite loop */
+    while (1)
+    {
+        if (new_data_received) {
+            new_data_received = 0;
+            last_activity = HAL_GetTick();
+            
+            char temp_buffer[ESP_RX_BUFFER_SIZE];
+            ESP_SafeBufferCopy(temp_buffer, esp_rx_buffer, ESP_RX_BUFFER_SIZE);
+            
+            // +IPD 확인
+            char* ipd_ptr = strstr(temp_buffer, "+IPD");
+            if (ipd_ptr != NULL) {
+                int link_id = ESP_ExtractLinkID(ipd_ptr);
+                if (link_id >= 0 && link_id <= 4) {
+                    ESP_HandleRequest(link_id);
+                }
+                ESP_ClearBuffer();
+            }
+        }
+        
+        // 버퍼 정리
+        if ((HAL_GetTick() - last_activity) > 5000) {
+            ESP_ClearBuffer();
+            last_activity = HAL_GetTick();
+        }
+        
+        HAL_Delay(10);
+    }
+}
+
+/* USER CODE BEGIN 4 */
+
+/* ==================== UART 인터럽트 ==================== */
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart) {
+    if (huart->Instance == USART2) {
+        if (esp_rx_index >= ESP_RX_BUFFER_SIZE - 1) {
+            esp_rx_index = 0;
+            memset((void*)esp_rx_buffer, 0, ESP_RX_BUFFER_SIZE);
+        }
+        
+        esp_rx_buffer[esp_rx_index++] = uart_rx_byte;
+        esp_rx_buffer[esp_rx_index] = '\0';
+        new_data_received = 1;
+        
+        HAL_UART_Receive_IT(&huart2, &uart_rx_byte, 1);
+    }
+}
+
+/* ==================== 릴레이 함수 ==================== */
+void Relay_Init(void) {
+    if (RELAY_NO) {
+        // Normally Open: HIGH = OFF
+        HAL_GPIO_WritePin(RELAY_PORT, RELAY_GPIO, GPIO_PIN_SET);
+        relay_state = 0;
+    } else {
+        // Normally Closed: LOW = OFF
+        HAL_GPIO_WritePin(RELAY_PORT, RELAY_GPIO, GPIO_PIN_RESET);
+        relay_state = 0;
+    }
+}
+
+void Relay_Set(uint8_t state) {
+    relay_state = state;
+    
+    if (RELAY_NO) {
+        // Normally Open: HIGH=OFF, LOW=ON
+        if (state) {
+            HAL_GPIO_WritePin(RELAY_PORT, RELAY_GPIO, GPIO_PIN_RESET);
+        } else {
+            HAL_GPIO_WritePin(RELAY_PORT, RELAY_GPIO, GPIO_PIN_SET);
+        }
+    } else {
+        // Normally Closed: HIGH=ON, LOW=OFF
+        if (state) {
+            HAL_GPIO_WritePin(RELAY_PORT, RELAY_GPIO, GPIO_PIN_SET);
+        } else {
+            HAL_GPIO_WritePin(RELAY_PORT, RELAY_GPIO, GPIO_PIN_RESET);
+        }
+    }
+}
+
+uint8_t Relay_GetState(void) {
+    return relay_state;
+}
+
+/* ==================== ESP-01 함수 ==================== */
+void ESP_SafeBufferCopy(char* dest, volatile uint8_t* src, size_t max_len) {
+    __disable_irq();
+    strncpy(dest, (const char*)src, max_len - 1);
+    dest[max_len - 1] = '\0';
+    __enable_irq();
+}
+
+void ESP_SendCommand(const char* cmd, uint32_t delay_ms) {
+    if (!cmd) return;
+    HAL_UART_Transmit(&huart2, (uint8_t*)cmd, strlen(cmd), 1000);
+    HAL_UART_Transmit(&huart2, (uint8_t*)"\r\n", 2, 1000);
+    HAL_Delay(delay_ms);
+}
+
+void ESP_ClearBuffer(void) {
+    __disable_irq();
+    memset((void*)esp_rx_buffer, 0, ESP_RX_BUFFER_SIZE);
+    esp_rx_index = 0;
+    __enable_irq();
+}
+
+int ESP_WaitResponse(const char* expected, uint32_t timeout) {
+    if (!expected) return 0;
+    uint32_t start = HAL_GetTick();
+    while ((HAL_GetTick() - start) < timeout) {
+        char temp[256];
+        ESP_SafeBufferCopy(temp, esp_rx_buffer, sizeof(temp));
+        if (strstr(temp, expected) != NULL) return 1;
+        if (strstr(temp, "ERROR") != NULL) return 0;
+        HAL_Delay(10);
+    }
+    return 0;
+}
+
+int ESP_InitWiFi(void) {
+    // AT 테스트
+    for (int i = 0; i < 3; i++) {
+        ESP_ClearBuffer();
+        ESP_SendCommand("AT", 500);
+        if (ESP_WaitResponse("OK", 1000)) break;
+    }
+    
+    ESP_SendCommand("ATE0", 500);
+    HAL_Delay(500);
+    
+    // Station Mode
+    ESP_ClearBuffer();
+    ESP_SendCommand("AT+CWMODE=1", 500);
+    if (!ESP_WaitResponse("OK", 2000)) return 0;
+    HAL_Delay(500);
+    
+    // WiFi 연결
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "AT+CWJAP=\"%s\",\"%s\"", WIFI_SSID, WIFI_PASSWORD);
+    
+    for (int retry = 0; retry < 3; retry++) {
+        ESP_ClearBuffer();
+        ESP_SendCommand(cmd, 1000);
+        if (ESP_WaitResponse("WIFI CONNECTED", 20000)) break;
+        if (retry < 2) HAL_Delay(3000);
+    }
+    
+    HAL_Delay(2000);
+    
+    // IP 주소 확인
+    ESP_ClearBuffer();
+    ESP_SendCommand("AT+CIFSR", 1000);
+    HAL_Delay(2000);
+    
+    // Multiple connections
+    ESP_ClearBuffer();
+    ESP_SendCommand("AT+CIPMUX=1", 500);
+    if (!ESP_WaitResponse("OK", 2000)) return 0;
+    HAL_Delay(500);
+    
+    // TCP Server
+    ESP_ClearBuffer();
+    ESP_SendCommand("AT+CIPSERVER=1,80", 500);
+    if (!ESP_WaitResponse("OK", 2000)) return 0;
+    HAL_Delay(500);
+    
+    ESP_ClearBuffer();
+    return 1;
+}
+
+int ESP_ExtractLinkID(const char* buffer) {
+    if (!buffer) return -1;
+    char* comma = strchr(buffer, ',');
+    if (!comma) return -1;
+    char id_char = *(comma + 1);
+    if (id_char < '0' || id_char > '4') return -1;
+    return id_char - '0';
+}
+
+void ESP_HandleRequest(int link_id) {
+    char temp[ESP_RX_BUFFER_SIZE];
+    ESP_SafeBufferCopy(temp, esp_rx_buffer, ESP_RX_BUFFER_SIZE);
+    
+    // /update?relay=1&state=X 요청 처리
+    if (strstr(temp, "GET /update?relay=1&state=1") != NULL) {
+        Relay_Set(1);
+        ESP_SendOK(link_id);
+    }
+    else if (strstr(temp, "GET /update?relay=1&state=0") != NULL) {
+        Relay_Set(0);
+        ESP_SendOK(link_id);
+    }
+    // 메인 페이지 요청
+    else if (strstr(temp, "GET / HTTP") != NULL || strstr(temp, "GET /index") != NULL) {
+        ESP_SendHTML(link_id);
+    }
+}
+
+void ESP_SendOK(int link_id) {
+    const char* ok_response = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nOK";
+    
+    char cmd[64];
+    int len = strlen(ok_response);
+    snprintf(cmd, sizeof(cmd), "AT+CIPSEND=%d,%d", link_id, len);
+    
+    ESP_ClearBuffer();
+    ESP_SendCommand(cmd, 100);
+    if (ESP_WaitResponse(">", 2000)) {
+        HAL_UART_Transmit(&huart2, (uint8_t*)ok_response, len, 2000);
+        ESP_WaitResponse("SEND OK", 2000);
+    }
+    
+    HAL_Delay(200);
+    snprintf(cmd, sizeof(cmd), "AT+CIPCLOSE=%d", link_id);
+    ESP_SendCommand(cmd, 500);
+}
+
+void ESP_SendHTML(int link_id) {
+    char html[2048];
+    int pos = 0;
+    
+    // HTML 생성
+    strcpy(html, html_part1);
+    pos = strlen(html);
+    
+    // 릴레이 상태에 따라 checked 추가
+    uint8_t current_state = Relay_GetState();
+    if (RELAY_NO) {
+        // Normally Open: state=1이면 ON (checked)
+        if (current_state == 1) {
+            strcpy(html + pos, html_checked);
+            pos += strlen(html_checked);
+        }
+    } else {
+        // Normally Closed: state=1이면 ON (checked)
+        if (current_state == 1) {
+            strcpy(html + pos, html_checked);
+            pos += strlen(html_checked);
+        }
+    }
+    
+    strcpy(html + pos, html_part2);
+    
+    // HTML 전송
+    char cmd[64];
+    int html_len = strlen(html);
+    snprintf(cmd, sizeof(cmd), "AT+CIPSEND=%d,%d", link_id, html_len);
+    
+    ESP_ClearBuffer();
+    ESP_SendCommand(cmd, 100);
+    if (ESP_WaitResponse(">", 2000)) {
+        HAL_UART_Transmit(&huart2, (uint8_t*)html, html_len, 5000);
+        ESP_WaitResponse("SEND OK", 3000);
+    }
+    
+    HAL_Delay(300);
+    snprintf(cmd, sizeof(cmd), "AT+CIPCLOSE=%d", link_id);
+    ESP_SendCommand(cmd, 500);
+}
